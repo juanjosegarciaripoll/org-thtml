@@ -1,4 +1,4 @@
-;;; ox-thtml.el --- Handlebar-style templates for org-mode
+;;; org-thtml.el --- Handlebar-style templates for org-mode -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2019 Juan Jose Garcia Ripoll
 
@@ -27,7 +27,7 @@
 
 ;;; Commentary:
 
-;; ox-html.el is an HTML templating system for Emacs and Org mode.
+;; org-thtml.el is an HTML templating system for Emacs and Org mode.
 ;; See the README file for details and instructions.
 
 ;;; Code:
@@ -35,7 +35,7 @@
 ;; We ensure the org infrastructure
 (require 'org)
 ;; We need this for LOOP
-(require 'cl)
+(require 'cl-lib)
 
 (defvar templated-html-version "0.3"
   "Version number for the templated-html library")
@@ -110,6 +110,15 @@ is processed by the templates while exporting.")
               (setq images (cons path images)))))))
     (nreverse images)))
 
+(defun templated-html--safe-export-data (data info)
+  "Convert DATA to HTML if INFO is a real plist export, else return DATA as string."
+  (if (and (hash-table-p (plist-get info :exported-data))
+           (not (stringp data)))
+      (org-export-data data info)
+    (if (stringp data)
+        data
+      (format "%s" data))))
+
 (defun templated-html--byte-compile (forms)
   (byte-compile
        `(lambda (contents info)
@@ -120,14 +129,27 @@ is processed by the templates while exporting.")
                  (input-file (plist-get info :input-file))
                  (input-url (templated-html--absolute-path input-file real-root "html"))
                  (root (templated-html--relative-path input-file real-root))
-                 (date (org-publish-find-date input-file info))
+                  ;; INFO is an export plist, not an org-publish project.
+                  ;; Passing it to `org-publish-find-date' makes Org treat
+                  ;; :export-options as a project name (Emacs 31+).
+                  (date-value (org-export-get-date info))
+                  (date (if date-value
+                            (org-time-string-to-time
+                             (templated-html--safe-export-data date-value info))
+                          (current-time)))
+                 ;; (description (if (plist-get info :description)
+                 ;;                  (org-export-data (plist-get info :description) info)
+                 ;;                templated-html-site-description))
                  (description (if (plist-get info :description)
-                                  (org-export-data (plist-get info :description) info)
-                                templated-html-site-description))
+                              (templated-html--safe-export-data (plist-get info :description) info)
+                            templated-html-site-description))
                  (site-url (or (plist-get info :site-url) templated-html-site-url))
                  (with-title (plist-get info :with-title))
+                 ;; (title (if (plist-get info :title)
+                 ;;            (org-export-data (plist-get info :title) info)
+                 ;;          templated-html-site-title))
                  (title (if (plist-get info :title)
-                            (org-export-data (plist-get info :title) info)
+                            (templated-html--safe-export-data (plist-get info :title) info)
                           templated-html-site-title))
                  (image (or (templated-html--image-name info)
                             (car (templated-html--collect-images info))))
@@ -160,11 +182,11 @@ statements. It reads the HTML until a handleblar expression
 {{form}} is found. Text in between expressions is inserted as is
 into the template. Forms {{a b c ...}} are interpreted as lisp
 expressions (a b c ...) except when they consist of just one
-element {{a}} which is read as-is. Special forms where 'a' is one
+element {{a}} which is read as-is. Special forms where `a' is one
 of :if, :each, :include are delegated to helper functions."
-  (loop with forms = nil
+  (cl-loop with forms = nil
         with head = nil
-        for item = (print (templated-html--read-form))
+         for item = (templated-html--read-form)
         while (not (or (eq item ':eof)
                        (member item end-marks)))
         do (cond ((null item))
@@ -172,7 +194,7 @@ of :if, :each, :include are delegated to helper functions."
                   ;; Maybe transcode characters to HTML entities?
                   (push item forms))
                  ((setq head (assoc (car item) templated-html-helper-alist))
-                  (push (funcall (cdr head) (rest item)) forms))
+                  (push (funcall (cdr head) (cdr item)) forms))
                  (t
                   (push item forms)))
         finally return `(concat ,@(nreverse forms))))
@@ -200,17 +222,42 @@ string, or an s-expression enclosed in a handlerbar {{form}}."
                (buffer-substring beg (- (point) 2))
              (buffer-substring beg (point-max)))))))
 
+;; (defun templated-html--relative-path (input-file base)
+;;   (apply 'concatenate 'string
+;;            (cl-loop for i in (cdr (split-string (file-relative-name input-file base)
+;;                                         "[/\\]"))
+;;                     collect "../")))
+
 (defun templated-html--relative-path (input-file base)
-  (apply 'concatenate 'string
-           (loop for i in (rest (split-string (file-relative-name input-file base)
-                                        "[/\\]"))
-                 collect "../")))
+  (concat
+   (mapconcat (lambda (_) "../")
+              (cdr (split-string (file-relative-name input-file base)
+                                 "[/\\]"))
+              "")))
+
+
+;; (defun templated-html--absolute-path (input-file real-root &optional ext)
+;;   (let ((file-name (concat "/" (file-relative-name input-file real-root))))
+;;     (if ext
+;;         (concat (file-name-sans-extension file-name) "." ext)
+;;       file-name)))
 
 (defun templated-html--absolute-path (input-file real-root &optional ext)
-  (let ((file-name (concat "/" (file-relative-name input-file real-root))))
-    (if ext
-        (concat (file-name-sans-extension file-name) "." ext)
-      file-name)))
+  "Retourne un chemin absolu sûr, avec log en cas d'arguments nil."
+  (unless input-file
+    (message "[templated-html] ERREUR: input-file est nil"))
+  (unless real-root
+    (message "[templated-html] ERREUR: real-root est nil"))
+
+  ;; Empêcher le crash : si un argument est nil, on retourne une chaîne vide
+  (if (or (not input-file) (not real-root))
+      ""
+    (let ((file-name (concat "/" (file-relative-name input-file real-root))))
+      (if ext
+          (concat (file-name-sans-extension file-name) "." ext)
+        file-name))))
+
+
 
 (defun templated-html--include (form)
   "Handler for {{:include filename}} statements."
@@ -228,7 +275,7 @@ string, or an s-expression enclosed in a handlerbar {{form}}."
 (defun templated-html--each (form)
   "Handler for {{:each list}}...{{:endeach}} blocks."
   `(apply 'concat
-          (loop for item in ,(car form)
+          (cl-loop for item in ,(car form)
                 collect ,(templated-html--read-block :endeach))))
 
 (defun templated-html-map-files (project-name function)
@@ -267,10 +314,32 @@ plus all other fields that belong to the project plist.
 
 SORT can be NIL, :NEWER, :OLDER, :TITLE or a predicate that compares two PLISTS.
 If it is not NIL, it is used to sort the posts according to the given order."
-  (let ((posts (templated-html-map-files
+  (let
+      ;; ((posts (templated-html-map-files
+      ;;           project-name
+      ;;           (lambda (full-file-name project)
+      ;;             (let ((file-name (file-relative-name full-file-name root)))
+      ;;               (and (string= "org" (file-name-extension file-name))
+      ;;                    (cl-list* :absolute-file-name full-file-name
+      ;;                              :file-name file-name
+      ;;                              :title (org-publish-find-title file-name project)
+      ;;                              :date (time-convert (org-publish-find-date file-name project)
+      ;;                                                  'integer)
+      ;;                              :url (concat (file-name-sans-extension file-name) ".html")
+      ;;                              :parse-tree nil
+      ;;                              :image-url nil
+      ;;                              :project project
+      ;;                              (cdr project)
+      ;;                              )))))))
+
+
+    ((posts (templated-html-map-files
                 project-name
                 (lambda (full-file-name project)
-                  (let ((file-name (file-relative-name full-file-name root)))
+                  (let* ((base (expand-file-name
+                                (file-name-as-directory
+                                 (org-publish-property :base-directory project))))
+                         (file-name (file-relative-name full-file-name base)))
                     (and (string= "org" (file-name-extension file-name))
                          (cl-list* :absolute-file-name full-file-name
                                    :file-name file-name
@@ -283,19 +352,20 @@ If it is not NIL, it is used to sort the posts according to the given order."
                                    :project project
                                    (cdr project)
                                    )))))))
+
     (when sort
       (cond ((eq sort :newer)
              (setq sort (lambda (p1 p2)
-                          (<= (plist p1 :date)
-                              (plist p2 :date)))))
+                          (<= (plist-get p1 :date)
+                              (plist-get p2 :date)))))
             ((eq sort :older)
              (setq sort (lambda (p1 p2)
-                          (<= (plist p1 :date)
-                              (plist p2 :date)))))
+                          (<= (plist-get p1 :date)
+                              (plist-get p2 :date)))))
             ((eq sort :title)
              (setq sort (lambda (p1 p2)
-                          (string< (plist p1 :title)
-                                   (plist p2 :title))))))
+                          (string< (plist-get p1 :title)
+                                   (plist-get p2 :title))))))
       (setq posts (sort posts sort)))
     posts))
 
@@ -351,7 +421,7 @@ representation for the files to include, as returned by
 
 (defun org-simple-rss--entry (entry style project)
   "Format ENTRY for the RSS feed.
-ENTRY is a file name.  STYLE is either 'list' or 'tree'.
+ENTRY is a file name.  STYLE is either  `list' or `tree'.
 PROJECT is the current project."
   (message "org-publish-entry %s" entry)
   (cond ((not (directory-name-p entry))
@@ -405,8 +475,9 @@ PROJECT is the current project."
       xsi:schemaLocation=\"
             http://www.sitemaps.org/schemas/sitemap/0.9
             http://www.sitemaps.org/schemas/sitemap/09/sitemap.xsd\">\n")
-      (loop for file in (directory-files-recursively directory rx)
+      (cl-loop for file in (directory-files-recursively directory rx)
             do (insert (format "<url>\n <loc>%s/%s</loc>\n <priority>0.5</priority>\n</url>\n"
                                base-url (file-relative-name file directory))))
       (insert "</urlset>"))))
-;;; ox-thtml.el ends here
+(provide 'org-thtml)
+;;; org-thtml.el ends here
